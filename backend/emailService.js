@@ -1,4 +1,5 @@
 import { Resend } from "resend";
+import { escapeHtml } from "./securityUtils.js";
 
 let resendClient = null;
 
@@ -68,16 +69,18 @@ export async function sendEmail({ to, subject, html, text }) {
 }
 
 export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }) {
+  const safeName = escapeHtml(monitorName);
+  const safeUrl = escapeHtml(monitorUrl);
   const formattedTime = new Date(startedAt).toUTCString();
-  const subject = `[PulseMonitor] Monitor Down — ${monitorName}`;
+  const subject = `[PulseMonitor] Monitor Down — ${safeName}`;
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background-color: #09090b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 12px;">
       <h2 style="color: #ef4444; margin-top: 0;">🔴 Alert: Monitor Down</h2>
       <p style="color: #a1a1aa; font-size: 14px;">One of your monitored services failed a health check and is currently unreachable.</p>
       
       <div style="background-color: #18181b; padding: 16px; border-radius: 8px; border: 1px solid #27272a; margin: 20px 0;">
-        <p style="margin: 6px 0;"><strong>Service Name:</strong> ${monitorName}</p>
-        <p style="margin: 6px 0;"><strong>Target URL:</strong> <a href="${monitorUrl}" style="color: #3b82f6;">${monitorUrl}</a></p>
+        <p style="margin: 6px 0;"><strong>Service Name:</strong> ${safeName}</p>
+        <p style="margin: 6px 0;"><strong>Target URL:</strong> <a href="${safeUrl}" style="color: #3b82f6;">${safeUrl}</a></p>
         <p style="margin: 6px 0;"><strong>Current Status:</strong> <span style="color: #ef4444; font-weight: bold;">Down</span></p>
         <p style="margin: 6px 0;"><strong>Incident Started:</strong> ${formattedTime}</p>
       </div>
@@ -96,11 +99,13 @@ export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }
     to,
     subject,
     html,
-    text: `[PulseMonitor] Alert: ${monitorName} is Down.\nTarget URL: ${monitorUrl}\nIncident Started: ${formattedTime}\nStatus: Down\nPlease inspect your server logs or open PulseMonitor.`,
+    text: `[PulseMonitor] Alert: ${safeName} is Down.\nTarget URL: ${safeUrl}\nIncident Started: ${formattedTime}\nStatus: Down\nPlease inspect your server logs or open PulseMonitor.`,
   });
 }
 
 export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt, resolvedAt }) {
+  const safeName = escapeHtml(monitorName);
+  const safeUrl = escapeHtml(monitorUrl);
   const startTime = new Date(startedAt).toUTCString();
   const recoverTime = new Date(resolvedAt).toUTCString();
   const durationMs = Math.max(0, new Date(resolvedAt).getTime() - new Date(startedAt).getTime());
@@ -112,15 +117,15 @@ export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt
     durationStr = `${min}m ${sec}s`;
   }
 
-  const subject = `[PulseMonitor] Monitor Recovered — ${monitorName}`;
+  const subject = `[PulseMonitor] Monitor Recovered — ${safeName}`;
   const html = `
     <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background-color: #09090b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 12px;">
       <h2 style="color: #22c55e; margin-top: 0;">🟢 Resolved: Monitor Recovered</h2>
       <p style="color: #a1a1aa; font-size: 14px;">Your service responded successfully to health checks and has returned to operational status.</p>
       
       <div style="background-color: #18181b; padding: 16px; border-radius: 8px; border: 1px solid #27272a; margin: 20px 0;">
-        <p style="margin: 6px 0;"><strong>Service Name:</strong> ${monitorName}</p>
-        <p style="margin: 6px 0;"><strong>Target URL:</strong> <a href="${monitorUrl}" style="color: #3b82f6;">${monitorUrl}</a></p>
+        <p style="margin: 6px 0;"><strong>Service Name:</strong> ${safeName}</p>
+        <p style="margin: 6px 0;"><strong>Target URL:</strong> <a href="${safeUrl}" style="color: #3b82f6;">${safeUrl}</a></p>
         <p style="margin: 6px 0;"><strong>Current Status:</strong> <span style="color: #22c55e; font-weight: bold;">Healthy</span></p>
         <p style="margin: 6px 0;"><strong>Incident Started:</strong> ${startTime}</p>
         <p style="margin: 6px 0;"><strong>Incident Resolved:</strong> ${recoverTime}</p>
@@ -137,6 +142,6 @@ export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt
     to,
     subject,
     html,
-    text: `[PulseMonitor] Resolved: ${monitorName} has Recovered.\nTarget URL: ${monitorUrl}\nIncident Started: ${startTime}\nResolved: ${recoverTime}\nTotal Downtime: ${durationStr}\nStatus: Healthy.`,
+    text: `[PulseMonitor] Resolved: ${safeName} has Recovered.\nTarget URL: ${safeUrl}\nIncident Started: ${startTime}\nResolved: ${recoverTime}\nTotal Downtime: ${durationStr}\nStatus: Healthy.`,
   });
 }

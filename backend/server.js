@@ -1,14 +1,102 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import cors from "cors";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { prisma } from "./prisma.js";
 import { sendOutageAlert, sendRecoveryAlert } from "./emailService.js";
+import { validateMonitorUrl, safeHttpRequest } from "./ssrfProtection.js";
+import { createRateLimiter } from "./rateLimiter.js";
+import {
+  validateMonitorInput,
+  validateRegisterInput,
+  validateLoginInput,
+  parsePositiveInt,
+} from "./securityUtils.js";
+
+// Explicitly load .env file if available without overwriting existing environment variables
+if (typeof process.loadEnvFile === "function") {
+  try {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    process.loadEnvFile(path.resolve(__dirname, ".env"));
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      console.warn("Warning: Could not load .env file:", error.message);
+    }
+  }
+}
+
+// Load and validate JWT secret (must be at least 32 bytes for HS256 security)
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || !JWT_SECRET.trim() || Buffer.byteLength(JWT_SECRET.trim(), "utf8") < 32) {
+  console.error("FATAL: JWT_SECRET environment variable is required and must be at least 32 bytes");
+  process.exit(1);
+}
 
 const app = express();
 
-app.use(cors());
-app.use(express.json());
+// Disable technology disclosure header
+app.disable("x-powered-by");
+
+// CORS configuration with explicitly allowed origins
+const defaultAllowedOrigins = [
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+];
+
+const envOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
+  : (process.env.CORS_ORIGIN ? [process.env.CORS_ORIGIN.trim()] : []);
+
+const allowedOrigins = Array.from(new Set([...defaultAllowedOrigins, ...envOrigins]));
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow server-to-server or curl requests with no origin
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error("CORS origin not allowed"), false);
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
+// Payload size limit to prevent request body flooding
+app.use(express.json({ limit: "100kb" }));
+
+// Rate limiters
+const apiLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 300,
+  message: "Too many requests, please try again later.",
+});
+
+const authLimiter = createRateLimiter({
+  windowMs: 60 * 1000, // 1 minute
+  max: 5,
+  message: "Too many login attempts. Please try again after 1 minute.",
+});
+
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10,
+  message: "Too many registration attempts. Please try again later.",
+});
+
+const monitorWriteLimiter = createRateLimiter({
+  windowMs: 60 * 1000, // 1 minute
+  max: 30,
+  message: "Too many monitor operations. Please try again later.",
+});
+
+// Apply general API rate limiter to all /api/ endpoints
+app.use("/api/", apiLimiter);
 
 function formatMonitor(monitor) {
   const recentLogs = [...(monitor.checkLogs || [])].reverse();
@@ -64,33 +152,21 @@ function formatNotification(notification) {
   };
 }
 
+/**
+ * Performs monitor health check preventing SSRF, DNS rebinding, and redirect attacks.
+ */
 async function checkMonitor(url) {
-  const start = Date.now();
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    controller.abort();
-  }, 10000);
-
   try {
-    const response = await fetch(url, { signal: controller.signal });
-
-    const responseTime = Date.now() - start;
-
-    return {
-      status: response.ok ? "Healthy" : "Down",
-      responseTime,
-      statusCode: response.status,
-      lastChecked: new Date().toISOString(),
-    };
-  } catch {
+    const result = await safeHttpRequest(url, { timeoutMs: 10000 });
+    return result;
+  } catch (error) {
+    console.warn(`[MonitorCheck] Health check failed for ${url}:`, error.message);
     return {
       status: "Down",
       responseTime: null,
       statusCode: null,
       lastChecked: new Date().toISOString(),
     };
-  } finally {
-    clearTimeout(timeoutId);
   }
 }
 
@@ -243,133 +319,8 @@ async function checkAllMonitors() {
   console.log("All monitors checked");
 }
 
-const ALLOWED_INTERVALS = [1, 5, 15];
-
-function validateMonitorInput(body) {
-  const { name, url, interval } = body || {};
-
-  if (typeof name !== "string" || name.trim().length === 0) {
-    return {
-      isValid: false,
-      error: "Name is required and cannot be empty or whitespace",
-    };
-  }
-
-  if (typeof url !== "string" || url.trim().length === 0) {
-    return {
-      isValid: false,
-      error: "URL is required",
-    };
-  }
-
-  const trimmedUrl = url.trim();
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(trimmedUrl);
-  } catch {
-    return {
-      isValid: false,
-      error: "Invalid URL format",
-    };
-  }
-
-  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-    return {
-      isValid: false,
-      error: "URL must use HTTP or HTTPS protocol",
-    };
-  }
-
-  const numInterval = Number(interval);
-  if (!Number.isInteger(numInterval) || !ALLOWED_INTERVALS.includes(numInterval)) {
-    return {
-      isValid: false,
-      error: "Interval must be 1, 5, or 15 minutes",
-    };
-  }
-
-  return {
-    isValid: true,
-    data: {
-      name: name.trim(),
-      url: trimmedUrl,
-      interval: numInterval,
-    },
-  };
-}
-
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function validateRegisterInput(body) {
-  const { name, email, password } = body || {};
-
-  if (typeof name !== "string" || name.trim().length === 0) {
-    return {
-      isValid: false,
-      error: "Name is required and cannot be empty",
-    };
-  }
-
-  if (typeof email !== "string" || email.trim().length === 0) {
-    return {
-      isValid: false,
-      error: "Email is required",
-    };
-  }
-
-  const normalizedEmail = email.trim().toLowerCase();
-  if (!EMAIL_REGEX.test(normalizedEmail)) {
-    return {
-      isValid: false,
-      error: "Invalid email format",
-    };
-  }
-
-  if (typeof password !== "string" || password.length < 6) {
-    return {
-      isValid: false,
-      error: "Password must be at least 6 characters long",
-    };
-  }
-
-  return {
-    isValid: true,
-    data: {
-      name: name.trim(),
-      email: normalizedEmail,
-      password,
-    },
-  };
-}
-
-function validateLoginInput(body) {
-  const { email, password } = body || {};
-
-  if (typeof email !== "string" || email.trim().length === 0) {
-    return {
-      isValid: false,
-      error: "Email is required",
-    };
-  }
-
-  if (typeof password !== "string" || password.length === 0) {
-    return {
-      isValid: false,
-      error: "Password is required",
-    };
-  }
-
-  return {
-    isValid: true,
-    data: {
-      email: email.trim().toLowerCase(),
-      password,
-    },
-  };
-}
-
 // Authentication Routes
-app.post("/api/auth/register", async (request, response, next) => {
+app.post("/api/auth/register", registerLimiter, async (request, response, next) => {
   try {
     const validation = validateRegisterInput(request.body);
     if (!validation.isValid) {
@@ -415,7 +366,7 @@ app.post("/api/auth/register", async (request, response, next) => {
   }
 });
 
-app.post("/api/auth/login", async (request, response, next) => {
+app.post("/api/auth/login", authLimiter, async (request, response, next) => {
   try {
     const validation = validateLoginInput(request.body);
     if (!validation.isValid) {
@@ -443,12 +394,12 @@ app.post("/api/auth/login", async (request, response, next) => {
       });
     }
 
-    const secret = process.env.JWT_SECRET || "pulsemonitor_jwt_dev_secret_key_2026";
     const expiresIn = process.env.JWT_EXPIRES_IN || "7d";
+    // Pin HMAC SHA-256 algorithm to prevent algorithm switching attacks
     const token = jwt.sign(
       { userId: user.id, email: user.email },
-      secret,
-      { expiresIn }
+      JWT_SECRET,
+      { expiresIn, algorithm: "HS256" }
     );
 
     response.json({
@@ -483,8 +434,14 @@ async function requireAuth(request, response, next) {
       });
     }
 
-    const secret = process.env.JWT_SECRET || "pulsemonitor_jwt_dev_secret_key_2026";
-    const decoded = jwt.verify(token, secret);
+    // Pin HMAC SHA-256 algorithm to reject "none" or asymmetric algorithms
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
+
+    if (!decoded || typeof decoded.userId !== "number") {
+      return response.status(401).json({
+        error: "Invalid or expired token",
+      });
+    }
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
@@ -499,7 +456,7 @@ async function requireAuth(request, response, next) {
 
     request.user = user;
     next();
-  } catch (error) {
+  } catch {
     return response.status(401).json({
       error: "Invalid or expired token",
     });
@@ -507,7 +464,7 @@ async function requireAuth(request, response, next) {
 }
 
 // Protected Monitor Routes
-app.post("/api/monitors", requireAuth, async (request, response, next) => {
+app.post("/api/monitors", requireAuth, monitorWriteLimiter, async (request, response, next) => {
   try {
     const validation = validateMonitorInput(request.body);
     if (!validation.isValid) {
@@ -518,6 +475,14 @@ app.post("/api/monitors", requireAuth, async (request, response, next) => {
 
     const { name, url, interval } = validation.data;
     const userId = request.user.id;
+
+    // Validate URL destination against SSRF
+    const ssrfCheck = await validateMonitorUrl(url);
+    if (!ssrfCheck.isValid) {
+      return response.status(400).json({
+        error: ssrfCheck.error,
+      });
+    }
 
     const result = await checkMonitor(url);
     const isHealthy = result.status === "Healthy";
@@ -557,10 +522,10 @@ app.post("/api/monitors", requireAuth, async (request, response, next) => {
   }
 });
 
-app.delete("/api/monitors/:id", requireAuth, async (request, response, next) => {
+app.delete("/api/monitors/:id", requireAuth, monitorWriteLimiter, async (request, response, next) => {
   try {
-    const id = Number(request.params.id);
-    if (isNaN(id)) {
+    const id = parsePositiveInt(request.params.id);
+    if (!id) {
       return response.status(400).json({ error: "Invalid monitor ID" });
     }
 
@@ -589,10 +554,10 @@ app.delete("/api/monitors/:id", requireAuth, async (request, response, next) => 
   }
 });
 
-app.put("/api/monitors/:id", requireAuth, async (request, response, next) => {
+app.put("/api/monitors/:id", requireAuth, monitorWriteLimiter, async (request, response, next) => {
   try {
-    const id = Number(request.params.id);
-    if (isNaN(id)) {
+    const id = parsePositiveInt(request.params.id);
+    if (!id) {
       return response.status(400).json({ error: "Invalid monitor ID" });
     }
 
@@ -618,6 +583,14 @@ app.put("/api/monitors/:id", requireAuth, async (request, response, next) => {
 
     const { name, url, interval } = validation.data;
 
+    // Validate URL destination against SSRF
+    const ssrfCheck = await validateMonitorUrl(url);
+    if (!ssrfCheck.isValid) {
+      return response.status(400).json({
+        error: ssrfCheck.error,
+      });
+    }
+
     const updated = await prisma.monitor.update({
       where: { id: existing.id },
       data: {
@@ -641,8 +614,8 @@ app.put("/api/monitors/:id", requireAuth, async (request, response, next) => {
 
 app.patch("/api/monitors/:id/pause", requireAuth, async (request, response, next) => {
   try {
-    const id = Number(request.params.id);
-    if (isNaN(id)) {
+    const id = parsePositiveInt(request.params.id);
+    if (!id) {
       return response.status(400).json({ error: "Invalid monitor ID" });
     }
 
@@ -878,8 +851,8 @@ app.patch("/api/notifications/read-all", requireAuth, async (request, response, 
 
 app.patch("/api/notifications/:id/read", requireAuth, async (request, response, next) => {
   try {
-    const id = Number(request.params.id);
-    if (isNaN(id)) {
+    const id = parsePositiveInt(request.params.id);
+    if (!id) {
       return response.status(400).json({ error: "Invalid notification ID" });
     }
 
@@ -905,14 +878,10 @@ app.patch("/api/notifications/:id/read", requireAuth, async (request, response, 
   }
 });
 
-app.get("/api/health", (request, response, next) => {
-  try {
-    response.json({
-      status: "ok",
-    });
-  } catch (error) {
-    next(error);
-  }
+app.get("/api/health", (request, response) => {
+  response.json({
+    status: "ok",
+  });
 });
 
 // 404 Route Not Found Handler
@@ -922,9 +891,13 @@ app.use((request, response) => {
   });
 });
 
-// Centralized Error Handling Middleware
+// Centralized Error Handling Middleware (Safe, non-disclosing)
 app.use((error, request, response, next) => {
-  console.error("Unhandled error:", error);
+  if (error.message === "CORS origin not allowed") {
+    return response.status(403).json({
+      error: "Not allowed by CORS",
+    });
+  }
 
   // Handle invalid JSON body syntax from express.json()
   if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
@@ -933,28 +906,44 @@ app.use((error, request, response, next) => {
     });
   }
 
-  const statusCode = error.status || error.statusCode || 500;
+  console.error("Unhandled error:", error.message || error);
+
+  const statusCode =
+    Number.isInteger(error.status) && error.status >= 400 && error.status < 600
+      ? error.status
+      : (Number.isInteger(error.statusCode) && error.statusCode >= 400 && error.statusCode < 600
+        ? error.statusCode
+        : 500);
+
+  // Never expose sensitive stack traces, DB credentials, or connection details
   const errorMessage =
-    statusCode >= 500 ? "Internal server error" : (error.message || "An error occurred");
+    statusCode >= 500
+      ? "Internal server error"
+      : (typeof error.message === "string" && !error.message.includes("\n") && error.message.length < 200
+        ? error.message
+        : "An error occurred");
 
   response.status(statusCode).json({
     error: errorMessage,
   });
 });
 
-app.listen(3000, () => {
-  console.log("Server running on port 3000");
+const PORT = process.env.PORT || 3000;
+export const server = app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
 });
 
 let isChecking = false;
-setInterval(async () => {
+export const monitorInterval = setInterval(async () => {
   if (isChecking) return;
   isChecking = true;
   try {
     await checkAllMonitors();
   } catch (error) {
-    console.error("Error in background monitoring loop:", error);
+    console.error("Error in background monitoring loop:", error.message || error);
   } finally {
     isChecking = false;
   }
 }, 10000);
+
+export { app };
