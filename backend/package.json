@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
     "dev": "node --watch --env-file-if-exists=.env server.js",
-    "test": "node test-security.js"
+    "test": "node test-security.js && node test-security-review-fixes.js",
+    "test:review": "node test-security-review-fixes.js"
   },
   "keywords": [],
   "author": "",

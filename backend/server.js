@@ -13,6 +13,8 @@ import {
   validateRegisterInput,
   validateLoginInput,
   parsePositiveInt,
+  resolveAllowedOrigins,
+  parseTrustProxy,
 } from "./securityUtils.js";
 
 // Explicitly load .env file if available without overwriting existing environment variables
@@ -39,17 +41,21 @@ const app = express();
 // Disable technology disclosure header
 app.disable("x-powered-by");
 
-// CORS configuration with explicitly allowed origins
-const defaultAllowedOrigins = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-];
+// Reverse proxy trust configuration
+const trustProxyResolution = parseTrustProxy(process.env.TRUST_PROXY);
+if (!trustProxyResolution.isValid) {
+  console.error(`FATAL: ${trustProxyResolution.error}`);
+  process.exit(1);
+}
+app.set("trust proxy", trustProxyResolution.trustProxy);
 
-const envOrigins = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
-  : (process.env.CORS_ORIGIN ? [process.env.CORS_ORIGIN.trim()] : []);
-
-const allowedOrigins = Array.from(new Set([...defaultAllowedOrigins, ...envOrigins]));
+// CORS configuration with environment-aware origin validation
+const originsResolution = resolveAllowedOrigins(process.env);
+if (!originsResolution.isValid) {
+  console.error(`FATAL: ${originsResolution.error}`);
+  process.exit(1);
+}
+const allowedOrigins = originsResolution.origins;
 
 app.use(
   cors({
@@ -59,7 +65,9 @@ app.use(
       if (allowedOrigins.includes(origin)) {
         return callback(null, true);
       }
-      return callback(new Error("CORS origin not allowed"), false);
+      const corsErr = new Error("CORS origin not allowed");
+      corsErr.status = 403;
+      return callback(corsErr, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],

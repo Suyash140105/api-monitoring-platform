@@ -477,11 +477,12 @@ export async function safeHttpRequest(targetUrl, options = {}) {
     }
 
     const cleanHost = parsed.hostname.replace(/^\[|\]$/g, "");
-    let targetIp = cleanHost;
+    let candidateIps = [];
 
     if (!net.isIP(cleanHost)) {
       // Resolve hostname to IP and check ALL records
-      const addresses = await dns.lookup(cleanHost, { all: true, verbatim: true });
+      const lookupFn = options.dnsLookupFn || dns.lookup;
+      const addresses = await lookupFn(cleanHost, { all: true, verbatim: true });
       if (!addresses || addresses.length === 0) {
         throw new Error(`DNS lookup returned no addresses for ${cleanHost}`);
       }
@@ -493,66 +494,109 @@ export async function safeHttpRequest(targetUrl, options = {}) {
         }
       }
 
-      // Pick the first validated address for direct connection (prevents DNS rebinding)
-      targetIp = addresses[0].address;
+      // Group into IPv4 and IPv6, preferring IPv4 for compatibility
+      const preferIPv4 = options.preferIPv4 ?? true;
+      if (preferIPv4) {
+        const ipv4 = addresses.filter((r) => r.family === 4).map((r) => r.address);
+        const ipv6 = addresses.filter((r) => r.family === 6).map((r) => r.address);
+        candidateIps = Array.from(new Set([...ipv4, ...ipv6]));
+      } else {
+        candidateIps = Array.from(new Set(addresses.map((r) => r.address)));
+      }
     } else {
       const check = isPrivateOrReservedIP(cleanHost);
       if (check.blocked) {
         throw new Error(`IP ${cleanHost} is forbidden: ${check.reason}`);
       }
+      candidateIps = [cleanHost];
     }
 
     const isHttps = parsed.protocol === "https:";
     const port = parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80);
-    const clientModule = isHttps ? https : http;
+    const clientModule = options.clientModule || (isHttps ? https : http);
 
-    // Perform direct-to-IP connection
-    const requestPromise = new Promise((resolve, reject) => {
-      const reqOptions = {
-        host: targetIp,
-        port,
-        path: parsed.pathname + parsed.search,
-        method: "GET",
-        headers: {
-          Host: parsed.host,
-          "User-Agent": "PulseMonitor/1.0",
-          Accept: "*/*",
-        },
-        timeout: remainingTime,
-      };
+    let response = null;
+    let lastConnectError = null;
 
-      if (isHttps) {
-        // Enforce SNI and certificate validation matching the original hostname
-        reqOptions.servername = parsed.hostname;
+    // Connect directly to validated IP addresses with safe IPv4/IPv6 fallback
+    for (let i = 0; i < candidateIps.length; i++) {
+      const targetIp = candidateIps[i];
+      const currentElapsed = Date.now() - startTime;
+      const currentRemaining = timeoutMs - currentElapsed;
+      if (currentRemaining <= 0) {
+        throw new Error("Request timed out");
       }
 
-      const req = clientModule.request(reqOptions, (res) => {
-        resolve({
-          statusCode: res.statusCode || 0,
-          headers: res.headers,
-          stream: res,
+      // Distribute remaining timeout so an unresponsive candidate does not exhaust the entire budget
+      const remainingCandidates = candidateIps.length - i;
+      const candidateTimeout = Math.min(
+        currentRemaining,
+        Math.max(1000, Math.floor(currentRemaining / remainingCandidates))
+      );
+
+      try {
+        response = await new Promise((resolve, reject) => {
+          const isIpV6 = net.isIPv6(targetIp);
+          const reqOptions = {
+            host: targetIp,
+            port,
+            path: parsed.pathname + parsed.search,
+            method: "GET",
+            headers: {
+              Host: parsed.host,
+              "User-Agent": "PulseMonitor/1.0",
+              Accept: "*/*",
+            },
+            timeout: candidateTimeout,
+            family: isIpV6 ? 6 : 4,
+          };
+
+          if (isHttps) {
+            // Enforce SNI and certificate validation matching the original hostname
+            reqOptions.servername = parsed.hostname;
+          }
+
+          const req = clientModule.request(reqOptions, (res) => {
+            resolve({
+              statusCode: res.statusCode || 0,
+              headers: res.headers,
+              stream: res,
+              connectedIp: targetIp,
+            });
+          });
+
+          req.on("timeout", () => {
+            req.destroy(new Error(`Connection to ${targetIp} timed out`));
+          });
+
+          req.on("error", (err) => {
+            reject(err);
+          });
+
+          req.end();
         });
-      });
 
-      req.on("timeout", () => {
-        req.destroy(new Error("Request connection timed out"));
-      });
+        // Connection succeeded, exit candidate loop
+        break;
+      } catch (err) {
+        lastConnectError = err;
+        // Proceed to try next validated candidate IP if available
+      }
+    }
 
-      req.on("error", (err) => {
-        reject(err);
-      });
+    if (!response) {
+      throw lastConnectError || new Error(`Failed to connect to any resolved address for ${cleanHost}`);
+    }
 
-      req.end();
-    });
-
-    const response = await requestPromise;
-
-    // Handle redirects manually
-    if (
+    // Handle redirects manually (RFC 9110: 301, 302, 303, 307, 308).
+    // Note: 304 Not Modified is NOT a redirect.
+    const isRedirect =
       response.statusCode >= 300 &&
       response.statusCode < 400 &&
-      response.headers.location
-    ) {
+      response.statusCode !== 304 &&
+      Boolean(response.headers.location);
+
+    if (isRedirect) {
       // Drain and close stream
       response.stream.resume();
 
@@ -571,11 +615,18 @@ export async function safeHttpRequest(targetUrl, options = {}) {
     response.stream.resume();
     const duration = Date.now() - startTime;
 
+    // HTTP Health Classification:
+    // - HTTP 200–299 responses are classified as Healthy.
+    // - HTTP 300–399 responses where redirect was not followed (e.g. 301 without Location, 304) are classified as Down.
+    // - HTTP 4xx and 5xx responses are classified as Down.
+    const isHealthy = response.statusCode >= 200 && response.statusCode <= 299;
+
     return {
       statusCode: response.statusCode,
-      status: response.statusCode >= 200 && response.statusCode < 400 ? "Healthy" : "Down",
+      status: isHealthy ? "Healthy" : "Down",
       responseTime: duration,
       lastChecked: new Date().toISOString(),
+      connectedIp: response.connectedIp,
     };
   }
 
