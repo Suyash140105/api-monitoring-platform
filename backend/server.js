@@ -8,6 +8,7 @@ import { prisma } from "./prisma.js";
 import { sendOutageAlert, sendRecoveryAlert } from "./emailService.js";
 import { validateMonitorUrl, safeHttpRequest } from "./ssrfProtection.js";
 import { createRateLimiter } from "./rateLimiter.js";
+import { MonitoringEngine, executeCheckWithRetry } from "./monitoringEngine.js";
 import {
   validateMonitorInput,
   validateRegisterInput,
@@ -161,170 +162,39 @@ function formatNotification(notification) {
 }
 
 /**
- * Performs monitor health check preventing SSRF, DNS rebinding, and redirect attacks.
+ * Performs monitor health check with bounded retry policy, SSRF protection,
+ * and accurate latency measurement.
  */
-async function checkMonitor(url) {
-  try {
-    const result = await safeHttpRequest(url, { timeoutMs: 10000 });
-    return result;
-  } catch (error) {
-    console.warn(`[MonitorCheck] Health check failed for ${url}:`, error.message);
-    return {
-      status: "Down",
-      responseTime: null,
-      statusCode: null,
-      lastChecked: new Date().toISOString(),
-    };
-  }
+async function checkMonitor(url, options = {}) {
+  const timeoutMs = options.timeoutMs || parseInt(process.env.MONITOR_TIMEOUT_MS, 10) || 10000;
+  const retryDelayMs = options.retryDelayMs || parseInt(process.env.MONITOR_RETRY_DELAY_MS, 10) || 1000;
+  return executeCheckWithRetry(url, {
+    totalBudgetMs: 15000,
+    attemptTimeoutMs: Math.min(timeoutMs, 7000),
+    retryDelayMs,
+    ...options,
+  });
 }
 
-async function checkAllMonitors() {
-  const monitors = await prisma.monitor.findMany({
-    where: { isPaused: false },
-    include: {
-      user: {
-        select: { id: true, email: true, name: true },
-      },
-    },
-  });
+// Monitoring Engine initialization
+const engineConcurrency = parseInt(process.env.MAX_CONCURRENT_CHECKS, 10) || 5;
+const engineMaxQueue = parseInt(process.env.MAX_QUEUE_SIZE, 10) || 100;
+const engineDbBatch = parseInt(process.env.DB_BATCH_SIZE, 10) || 50;
 
-  const now = Date.now();
+export const monitoringEngine = new MonitoringEngine({
+  concurrency: engineConcurrency,
+  maxQueueSize: engineMaxQueue,
+  dbBatchSize: engineDbBatch,
+  checkIntervalMs: 10000,
+  prisma,
+  emailService: {
+    sendOutageAlert,
+    sendRecoveryAlert,
+  },
+});
 
-  for (const monitor of monitors) {
-    const intervalMinutes = Number(monitor.interval) || 1;
-    const intervalMs = intervalMinutes * 60 * 1000;
-    const lastCheckedMs = monitor.lastChecked
-      ? new Date(monitor.lastChecked).getTime()
-      : 0;
-
-    if (monitor.lastChecked && now - lastCheckedMs < intervalMs) {
-      continue;
-    }
-
-    const result = await checkMonitor(monitor.url);
-
-    const previousStatus = monitor.status;
-    const currentStatus = result.status;
-    console.log(
-      "STATUS CHECK:",
-      monitor.name,
-      "Previous:",
-      previousStatus,
-      "Current:",
-      currentStatus
-    );
-
-    if (previousStatus === "Healthy" && currentStatus === "Down") {
-      const existingOpenIncident = await prisma.incident.findFirst({
-        where: {
-          monitorId: monitor.id,
-          status: "Open",
-        },
-      });
-
-      if (!existingOpenIncident) {
-        console.log(`Incident started: ${monitor.name}`);
-        const newIncident = await prisma.incident.create({
-          data: {
-            monitorId: monitor.id,
-            startedAt: new Date(),
-            status: "Open",
-          },
-        });
-
-        await prisma.notification.create({
-          data: {
-            userId: monitor.userId,
-            monitorId: monitor.id,
-            incidentId: newIncident.id,
-            type: "INCIDENT_OPENED",
-            title: "Monitor Down",
-            message: `${monitor.name} is down.`,
-          },
-        });
-
-        // Trigger outage email asynchronously (safe, non-blocking)
-        if (monitor.user?.email) {
-          sendOutageAlert({
-            to: monitor.user.email,
-            monitorName: monitor.name,
-            monitorUrl: monitor.url,
-            startedAt: newIncident.startedAt,
-          }).catch((err) =>
-            console.error("[EmailService] Error dispatching outage alert:", err)
-          );
-        }
-      }
-    }
-
-    if (previousStatus === "Down" && currentStatus === "Healthy") {
-      console.log(`Incident resolved: ${monitor.name}`);
-
-      const openIncident = await prisma.incident.findFirst({
-        where: {
-          monitorId: monitor.id,
-          status: "Open",
-        },
-        orderBy: { startedAt: "desc" },
-      });
-
-      if (openIncident) {
-        const resolvedIncident = await prisma.incident.update({
-          where: { id: openIncident.id },
-          data: {
-            resolvedAt: new Date(),
-            status: "Resolved",
-          },
-        });
-
-        await prisma.notification.create({
-          data: {
-            userId: monitor.userId,
-            monitorId: monitor.id,
-            incidentId: openIncident.id,
-            type: "INCIDENT_RESOLVED",
-            title: "Monitor Recovered",
-            message: `${monitor.name} has recovered.`,
-          },
-        });
-
-        // Trigger recovery email asynchronously (safe, non-blocking)
-        if (monitor.user?.email) {
-          sendRecoveryAlert({
-            to: monitor.user.email,
-            monitorName: monitor.name,
-            monitorUrl: monitor.url,
-            startedAt: openIncident.startedAt,
-            resolvedAt: resolvedIncident.resolvedAt,
-          }).catch((err) =>
-            console.error("[EmailService] Error dispatching recovery alert:", err)
-          );
-        }
-      }
-    }
-
-    const isHealthy = currentStatus === "Healthy";
-    await prisma.monitor.update({
-      where: { id: monitor.id },
-      data: {
-        status: isHealthy ? "Healthy" : "Down",
-        responseTime: result.responseTime,
-        statusCode: result.statusCode,
-        lastChecked: result.lastChecked ? new Date(result.lastChecked) : new Date(),
-        totalChecks: { increment: 1 },
-        successChecks: isHealthy ? { increment: 1 } : undefined,
-        checkLogs: {
-          create: {
-            latency: result.responseTime,
-            statusCode: result.statusCode,
-            status: isHealthy ? "Healthy" : "Down",
-          },
-        },
-      },
-    });
-  }
-
-  console.log("All monitors checked");
+export async function checkAllMonitors() {
+  return monitoringEngine.tick();
 }
 
 // Authentication Routes
@@ -941,17 +811,82 @@ export const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
 
-let isChecking = false;
-export const monitorInterval = setInterval(async () => {
-  if (isChecking) return;
-  isChecking = true;
-  try {
-    await checkAllMonitors();
-  } catch (error) {
-    console.error("Error in background monitoring loop:", error.message || error);
-  } finally {
-    isChecking = false;
-  }
-}, 10000);
+// Start background monitoring engine
+monitoringEngine.start();
+export const monitorInterval = monitoringEngine.schedulerTimer;
 
-export { app };
+let isShuttingDown = false;
+let shutdownPromise = null;
+
+export async function gracefulShutdown(signal = "SIGTERM") {
+  if (shutdownPromise) return shutdownPromise;
+  isShuttingDown = true;
+  console.log(`[Server] Received ${signal}. Initiating graceful shutdown...`);
+
+  shutdownPromise = (async () => {
+    // 1. Initiate outbound monitoring engine shutdown immediately (timer cleared, in-flight ticks & checks stopped)
+    const engineStopPromise = (async () => {
+      try {
+        await monitoringEngine.stop({ gracePeriodMs: 5000 });
+        console.log("[MonitoringEngine] Stopped successfully.");
+      } catch (err) {
+        console.error("[MonitoringEngine] Shutdown error:", err.message || err);
+      }
+    })();
+
+    // 2. Concurrently close inbound HTTP server with bounded timeout & forced connection cleanup
+    const serverClosePromise = new Promise((resolve) => {
+      if (server && server.listening) {
+        let closed = false;
+        const timeoutTimer = setTimeout(() => {
+          if (!closed) {
+            closed = true;
+            console.warn("[Server] Inbound server close timed out; forcing close of remaining connections.");
+            if (typeof server.closeAllConnections === "function") {
+              try { server.closeAllConnections(); } catch {}
+            }
+            resolve();
+          }
+        }, 3000);
+
+        server.close(() => {
+          if (!closed) {
+            closed = true;
+            clearTimeout(timeoutTimer);
+            resolve();
+          }
+        });
+
+        if (typeof server.closeIdleConnections === "function") {
+          try { server.closeIdleConnections(); } catch {}
+        }
+      } else {
+        resolve();
+      }
+    }).then(() => {
+      console.log("[Server] HTTP server closed.");
+    });
+
+    // 3. Await both inbound server closure and outbound monitoring engine stop
+    await Promise.all([serverClosePromise, engineStopPromise]);
+
+    // 4. Disconnect Prisma database client only after monitoring and HTTP work settle
+    try {
+      await prisma.$disconnect();
+      console.log("[Prisma] Database disconnected.");
+    } catch (err) {
+      console.error("[Prisma] Disconnect error:", err.message || err);
+    }
+  })();
+
+  return shutdownPromise;
+}
+
+process.on("SIGTERM", () => {
+  gracefulShutdown("SIGTERM").then(() => process.exit(0));
+});
+process.on("SIGINT", () => {
+  gracefulShutdown("SIGINT").then(() => process.exit(0));
+});
+
+export { app, checkMonitor };

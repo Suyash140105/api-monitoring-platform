@@ -441,7 +441,17 @@ export async function validateMonitorUrl(urlString) {
  * Redirects are handled manually up to maxRedirects (default 5). Each redirect
  * target is fully re-validated before connecting.
  */
+function createAbortError(message = "The operation was aborted") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
 export async function safeHttpRequest(targetUrl, options = {}) {
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 10000;
   const startTime = Date.now();
@@ -450,6 +460,9 @@ export async function safeHttpRequest(targetUrl, options = {}) {
   let redirectsCount = 0;
 
   while (redirectsCount <= maxRedirects) {
+    if (options.signal?.aborted) {
+      throw createAbortError();
+    }
     const elapsed = Date.now() - startTime;
     const remainingTime = Math.max(500, timeoutMs - elapsed);
     if (elapsed >= timeoutMs) {
@@ -481,8 +494,14 @@ export async function safeHttpRequest(targetUrl, options = {}) {
 
     if (!net.isIP(cleanHost)) {
       // Resolve hostname to IP and check ALL records
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
       const lookupFn = options.dnsLookupFn || dns.lookup;
       const addresses = await lookupFn(cleanHost, { all: true, verbatim: true });
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
       if (!addresses || addresses.length === 0) {
         throw new Error(`DNS lookup returned no addresses for ${cleanHost}`);
       }
@@ -520,6 +539,10 @@ export async function safeHttpRequest(targetUrl, options = {}) {
 
     // Connect directly to validated IP addresses with safe IPv4/IPv6 fallback
     for (let i = 0; i < candidateIps.length; i++) {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+
       const targetIp = candidateIps[i];
       const currentElapsed = Date.now() - startTime;
       const currentRemaining = timeoutMs - currentElapsed;
@@ -536,6 +559,16 @@ export async function safeHttpRequest(targetUrl, options = {}) {
 
       try {
         response = await new Promise((resolve, reject) => {
+          let settled = false;
+          let onAbort = null;
+
+          const cleanup = () => {
+            if (onAbort && options.signal) {
+              options.signal.removeEventListener("abort", onAbort);
+              onAbort = null;
+            }
+          };
+
           const isIpV6 = net.isIPv6(targetIp);
           const reqOptions = {
             host: targetIp,
@@ -557,6 +590,9 @@ export async function safeHttpRequest(targetUrl, options = {}) {
           }
 
           const req = clientModule.request(reqOptions, (res) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
             resolve({
               statusCode: res.statusCode || 0,
               headers: res.headers,
@@ -565,11 +601,38 @@ export async function safeHttpRequest(targetUrl, options = {}) {
             });
           });
 
+          if (options.signal) {
+            if (options.signal.aborted) {
+              settled = true;
+              cleanup();
+              const abortErr = createAbortError();
+              req.destroy(abortErr);
+              return reject(abortErr);
+            }
+            onAbort = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              const abortErr = createAbortError();
+              req.destroy(abortErr);
+              reject(abortErr);
+            };
+            options.signal.addEventListener("abort", onAbort, { once: true });
+          }
+
           req.on("timeout", () => {
-            req.destroy(new Error(`Connection to ${targetIp} timed out`));
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const timeoutErr = new Error(`Connection to ${targetIp} timed out`);
+            req.destroy(timeoutErr);
+            reject(timeoutErr);
           });
 
           req.on("error", (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
             reject(err);
           });
 
@@ -580,6 +643,9 @@ export async function safeHttpRequest(targetUrl, options = {}) {
         break;
       } catch (err) {
         lastConnectError = err;
+        if (options.signal?.aborted || err.name === "AbortError") {
+          throw err;
+        }
         // Proceed to try next validated candidate IP if available
       }
     }
