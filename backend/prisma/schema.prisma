@@ -22,6 +22,12 @@ enum NotificationType {
   INCIDENT_RESOLVED
 }
 
+enum AnalysisStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
 model User {
   id            Int            @id @default(autoincrement())
   name          String
@@ -68,6 +74,7 @@ model Incident {
   updatedAt     DateTime       @updatedAt
 
   notifications Notification[]
+  analysis      IncidentAnalysis?
 }
 
 model CheckLog {
@@ -93,4 +100,22 @@ model Notification {
   message    String
   isRead     Boolean          @default(false)
   createdAt  DateTime         @default(now())
+}
+
+model IncidentAnalysis {
+  id              Int            @id @default(autoincrement())
+  incidentId      Int            @unique
+  incident        Incident       @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  status          AnalysisStatus @default(PENDING)
+  classification  String?
+  severity        String?
+  summary         String?        @db.Text
+  probableCause   String?        @db.Text
+  recommendations Json?
+  confidence      Float?
+  errorMessage    String?        @db.Text
+  provider        String?
+  model           String?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 }

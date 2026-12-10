@@ -1,5 +1,6 @@
 import React from "react";
-import { ShieldCheck, Clock } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { ShieldCheck, Clock, Sparkles, ChevronRight } from "lucide-react";
 
 export function formatDuration(startedAt, resolvedAt) {
   if (!startedAt) return "—";
@@ -27,6 +28,8 @@ export function formatDuration(startedAt, resolvedAt) {
 }
 
 export default function IncidentTable({ incidents = [] }) {
+  const navigate = useNavigate();
+
   return (
     <div className="bg-card border border-border rounded-xl overflow-hidden shadow-sm">
       <div className="p-6 border-b border-border flex items-center justify-between">
@@ -58,6 +61,7 @@ export default function IncidentTable({ incidents = [] }) {
                 <th className="px-6 py-4">Started</th>
                 <th className="px-6 py-4">Recovered</th>
                 <th className="px-6 py-4">Duration</th>
+                <th className="px-6 py-4 text-right">Analysis</th>
               </tr>
             </thead>
 
@@ -67,7 +71,8 @@ export default function IncidentTable({ incidents = [] }) {
                 return (
                   <tr
                     key={incident.id}
-                    className={`transition-colors ${
+                    onClick={() => navigate(`/incidents/${incident.id}`)}
+                    className={`transition-colors cursor-pointer ${
                       isOpen
                         ? "bg-red-500/[0.03] hover:bg-red-500/[0.07]"
                         : "hover:bg-accent/30"
@@ -112,6 +117,20 @@ export default function IncidentTable({ incidents = [] }) {
                         <Clock size={14} className="text-zinc-500" />
                         {formatDuration(incident.startedAt, incident.resolvedAt)}
                       </span>
+                    </td>
+
+                    <td
+                      className="px-6 py-4 text-right whitespace-nowrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Link
+                        to={`/incidents/${incident.id}`}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-accent/60 hover:bg-accent border border-border text-zinc-200 hover:text-white transition-colors"
+                      >
+                        <Sparkles size={13} className="text-indigo-400" />
+                        <span>Inspect / AI</span>
+                        <ChevronRight size={13} className="text-zinc-400" />
+                      </Link>
                     </td>
                   </tr>
                 );

@@ -9,6 +9,8 @@ import { sendOutageAlert, sendRecoveryAlert } from "./emailService.js";
 import { validateMonitorUrl, safeHttpRequest } from "./ssrfProtection.js";
 import { createRateLimiter } from "./rateLimiter.js";
 import { MonitoringEngine, executeCheckWithRetry } from "./monitoringEngine.js";
+import { AiIncidentAnalyst } from "./aiService.js";
+import { createAiIncidentRouter } from "./aiRoutes.js";
 import {
   validateMonitorInput,
   validateRegisterInput,
@@ -104,6 +106,14 @@ const monitorWriteLimiter = createRateLimiter({
   message: "Too many monitor operations. Please try again later.",
 });
 
+const aiAnalysisLimiter = createRateLimiter({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10,
+  message: "Too many AI analysis requests. Please try again later.",
+  keyGenerator: (req) =>
+    req.user?.id ? `user:${req.user.id}` : req.ip || req.socket?.remoteAddress || "unknown",
+});
+
 // Apply general API rate limiter to all /api/ endpoints
 app.use("/api/", apiLimiter);
 
@@ -176,6 +186,10 @@ async function checkMonitor(url, options = {}) {
   });
 }
 
+export const aiAnalyst = new AiIncidentAnalyst({
+  prisma,
+});
+
 // Monitoring Engine initialization
 const engineConcurrency = parseInt(process.env.MAX_CONCURRENT_CHECKS, 10) || 5;
 const engineMaxQueue = parseInt(process.env.MAX_QUEUE_SIZE, 10) || 100;
@@ -191,6 +205,7 @@ export const monitoringEngine = new MonitoringEngine({
     sendOutageAlert,
     sendRecoveryAlert,
   },
+  aiService: aiAnalyst,
 });
 
 export async function checkAllMonitors() {
@@ -567,6 +582,15 @@ app.get("/api/incidents", requireAuth, async (request, response, next) => {
     next(error);
   }
 });
+
+app.use(
+  "/api/incidents",
+  createAiIncidentRouter({
+    requireAuth,
+    aiAnalyst,
+    analysisLimiter: aiAnalysisLimiter,
+  })
+);
 
 app.get("/api/analytics", requireAuth, async (request, response, next) => {
   try {

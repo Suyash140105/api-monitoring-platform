@@ -278,6 +278,7 @@ export class MonitoringEngine {
     dbBatchSize = 50,
     prisma = defaultPrisma,
     emailService = { sendOutageAlert, sendRecoveryAlert },
+    aiService = null,
   } = {}) {
     this.concurrency = concurrency;
     this.maxQueueSize = maxQueueSize;
@@ -285,6 +286,7 @@ export class MonitoringEngine {
     this.dbBatchSize = dbBatchSize;
     this.prisma = prisma;
     this.emailService = emailService;
+    this.aiService = aiService;
 
     // Per-monitor in-memory active check locks
     this.activeMonitorIds = new Set();
@@ -508,6 +510,7 @@ export class MonitoringEngine {
     const previousStatus = monitor.status;
     const currentStatus = result.status;
     let emailToSend = null;
+    let newlyOpenedIncidentId = null;
 
     try {
       const executeTx = async (tx) => {
@@ -528,6 +531,7 @@ export class MonitoringEngine {
                 status: "Open",
               },
             });
+            newlyOpenedIncidentId = newIncident.id;
 
             await tx.notification.create({
               data: {
@@ -661,6 +665,25 @@ export class MonitoringEngine {
           }
         } catch (emailErr) {
           console.error("[MonitoringEngine] Failed to dispatch alert email:", emailErr.message || emailErr);
+        }
+      }
+
+      // 5. Trigger non-blocking AI incident analysis AFTER transaction commit
+      if (newlyOpenedIncidentId && this.aiService?.analyzeIncidentInBackground) {
+        try {
+          Promise.resolve(
+            this.aiService.analyzeIncidentInBackground(newlyOpenedIncidentId)
+          ).catch((aiErr) =>
+            console.error(
+              `[MonitoringEngine] Background AI analysis error for incident ${newlyOpenedIncidentId}:`,
+              aiErr?.message || aiErr
+            )
+          );
+        } catch (aiSyncErr) {
+          console.error(
+            `[MonitoringEngine] Failed to dispatch background AI analysis for incident ${newlyOpenedIncidentId}:`,
+            aiSyncErr?.message || aiSyncErr
+          );
         }
       }
     } catch (dbErr) {

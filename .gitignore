@@ -5,3 +5,6 @@
 
 dist/
 .vite/
+coverage/
+*.log
+.DS_Store
