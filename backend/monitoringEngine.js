@@ -261,6 +261,38 @@ export function shouldCheckMonitor(monitor, now = Date.now()) {
 }
 
 /**
+ * Parses a positive integer configuration value, returning fallback if missing or invalid.
+ */
+function parsePositiveConfigInt(val, fallback) {
+  const parsed = parseInt(val, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
+ * Resolves retry/timeout options for monitor checks from explicit overrides and environment variables.
+ */
+export function resolveCheckConfig({ env = process.env, timeoutMs, retryDelayMs, totalBudgetMs } = {}) {
+  const resolvedTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : parsePositiveConfigInt(env.MONITOR_TIMEOUT_MS, 10000);
+  const resolvedRetryDelayMs =
+    Number.isFinite(retryDelayMs) && retryDelayMs > 0
+      ? retryDelayMs
+      : parsePositiveConfigInt(env.MONITOR_RETRY_DELAY_MS, 1000);
+  const resolvedTotalBudgetMs =
+    Number.isFinite(totalBudgetMs) && totalBudgetMs > 0
+      ? totalBudgetMs
+      : Math.max(15000, resolvedTimeoutMs);
+
+  return {
+    totalBudgetMs: resolvedTotalBudgetMs,
+    attemptTimeoutMs: Math.min(resolvedTimeoutMs, 7000, resolvedTotalBudgetMs),
+    retryDelayMs: resolvedRetryDelayMs,
+  };
+}
+
+/**
  * Monitoring Engine: manages worker concurrency, in-memory locking,
  * bounded work queue, fair database batching, atomic incident lifecycle,
  * and graceful cancellation shutdown.
@@ -276,6 +308,11 @@ export class MonitoringEngine {
     maxQueueSize = 100,
     checkIntervalMs = 10000,
     dbBatchSize = 50,
+    timeoutMs,
+    retryDelayMs,
+    totalBudgetMs,
+    env = process.env,
+    httpRequestFn,
     prisma = defaultPrisma,
     emailService = { sendOutageAlert, sendRecoveryAlert },
     aiService = null,
@@ -284,6 +321,8 @@ export class MonitoringEngine {
     this.maxQueueSize = maxQueueSize;
     this.checkIntervalMs = checkIntervalMs;
     this.dbBatchSize = dbBatchSize;
+    this.checkConfig = resolveCheckConfig({ env, timeoutMs, retryDelayMs, totalBudgetMs });
+    this.httpRequestFn = httpRequestFn;
     this.prisma = prisma;
     this.emailService = emailService;
     this.aiService = aiService;
@@ -490,7 +529,12 @@ export class MonitoringEngine {
     let result = null;
 
     try {
-      result = await executeCheckWithRetry(monitor.url, options);
+      const checkOptions = {
+        ...this.checkConfig,
+        ...(this.httpRequestFn ? { httpRequestFn: this.httpRequestFn } : {}),
+        ...options,
+      };
+      result = await executeCheckWithRetry(monitor.url, checkOptions);
     } catch (err) {
       result = {
         status: "Down",

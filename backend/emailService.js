@@ -1,5 +1,51 @@
 import { Resend } from "resend";
-import { escapeHtml } from "./securityUtils.js";
+import { escapeHtml, isValidOrigin } from "./securityUtils.js";
+
+const DEFAULT_FRONTEND_URL = "http://localhost:5173";
+
+/**
+ * Resolves the base frontend URL used in alert email links.
+ * Precedence: FRONTEND_URL -> first valid entry in ALLOWED_ORIGINS/CORS_ORIGIN -> localhost default.
+ */
+export function resolveFrontendUrl(env = process.env) {
+  const candidates = [];
+
+  if (typeof env.FRONTEND_URL === "string" && env.FRONTEND_URL.trim()) {
+    candidates.push(env.FRONTEND_URL.trim().replace(/\/+$/, ""));
+  }
+
+  const rawOrigins =
+    typeof env.ALLOWED_ORIGINS === "string" && env.ALLOWED_ORIGINS.trim()
+      ? env.ALLOWED_ORIGINS
+      : (typeof env.CORS_ORIGIN === "string" && env.CORS_ORIGIN.trim() ? env.CORS_ORIGIN : "");
+
+  if (rawOrigins) {
+    for (const entry of rawOrigins.split(",")) {
+      const trimmed = entry.trim().replace(/\/+$/, "");
+      if (trimmed) candidates.push(trimmed);
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (isValidOrigin(candidate)) {
+      return candidate;
+    }
+    try {
+      const parsed = new URL(candidate);
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username &&
+        !parsed.password
+      ) {
+        return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+      }
+    } catch {
+      // Ignore invalid candidate and continue to fallback
+    }
+  }
+
+  return DEFAULT_FRONTEND_URL;
+}
 
 let resendClient = null;
 
@@ -71,6 +117,7 @@ export async function sendEmail({ to, subject, html, text }) {
 export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }) {
   const safeName = escapeHtml(monitorName);
   const safeUrl = escapeHtml(monitorUrl);
+  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl()}/incidents`);
   const formattedTime = new Date(startedAt).toUTCString();
   const subject = `[PulseMonitor] Monitor Down — ${safeName}`;
   const html = `
@@ -90,7 +137,7 @@ export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }
       </p>
       
       <div style="margin-top: 24px;">
-        <a href="http://localhost:5173/incidents" style="display: inline-block; background-color: #ffffff; color: #000000; font-weight: 600; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-size: 13px;">View Incidents in PulseMonitor</a>
+        <a href="${safeIncidentsUrl}" style="display: inline-block; background-color: #ffffff; color: #000000; font-weight: 600; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-size: 13px;">View Incidents in PulseMonitor</a>
       </div>
     </div>
   `;
@@ -106,6 +153,7 @@ export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }
 export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt, resolvedAt }) {
   const safeName = escapeHtml(monitorName);
   const safeUrl = escapeHtml(monitorUrl);
+  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl()}/incidents`);
   const startTime = new Date(startedAt).toUTCString();
   const recoverTime = new Date(resolvedAt).toUTCString();
   const durationMs = Math.max(0, new Date(resolvedAt).getTime() - new Date(startedAt).getTime());
@@ -133,7 +181,7 @@ export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt
       </div>
 
       <div style="margin-top: 24px;">
-        <a href="http://localhost:5173/incidents" style="display: inline-block; background-color: #ffffff; color: #000000; font-weight: 600; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-size: 13px;">View Dashboard</a>
+        <a href="${safeIncidentsUrl}" style="display: inline-block; background-color: #ffffff; color: #000000; font-weight: 600; padding: 10px 18px; border-radius: 6px; text-decoration: none; font-size: 13px;">View Dashboard</a>
       </div>
     </div>
   `;

@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env server.js",
     "dev": "node --watch --env-file-if-exists=.env server.js",
-    "test": "node test-monitoring-engine.js && node test-scheduler.js && node --env-file-if-exists=.env test-api-integration.js && node test-security.js && node test-security-review-fixes.js && node test-ai-analyst.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:legacy": "node test-monitoring-engine.js && node test-scheduler.js && node --env-file-if-exists=.env test-api-integration.js && node test-security.js && node test-security-review-fixes.js && node test-ai-analyst.js",
     "test:review": "node test-security-review-fixes.js"
   },
   "keywords": [],
@@ -22,6 +25,9 @@
     "resend": "^6.28.0"
   },
   "devDependencies": {
-    "prisma": "^6.4.1"
+    "@vitest/coverage-v8": "^5.1.2",
+    "prisma": "^6.4.1",
+    "supertest": "^7.3.2",
+    "vitest": "^5.1.2"
   }
 }

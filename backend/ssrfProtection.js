@@ -342,8 +342,8 @@ export function isForbiddenHostname(hostname) {
     }
   }
 
-  // If normalized hostname is directly an IP address
-  if (net.isIP(normalized)) {
+  // If normalized hostname is directly an IP address (including dotted-octal IPv4 like 0177.0.0.1)
+  if (net.isIP(normalized) || parseIPv4(normalized)) {
     return isPrivateOrReservedIP(normalized);
   }
 
