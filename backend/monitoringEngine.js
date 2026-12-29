@@ -1,6 +1,6 @@
 import { safeHttpRequest } from "./ssrfProtection.js";
 import { prisma as defaultPrisma } from "./prisma.js";
-import { sendOutageAlert, sendRecoveryAlert } from "./emailService.js";
+import { createEmailService } from "./emailService.js";
 
 /**
  * Checks whether an error is transient and eligible for a single retry.
@@ -314,17 +314,18 @@ export class MonitoringEngine {
     env = process.env,
     httpRequestFn,
     prisma = defaultPrisma,
-    emailService = { sendOutageAlert, sendRecoveryAlert },
+    emailService,
     aiService = null,
   } = {}) {
     this.concurrency = concurrency;
     this.maxQueueSize = maxQueueSize;
     this.checkIntervalMs = checkIntervalMs;
     this.dbBatchSize = dbBatchSize;
+    this.env = env;
     this.checkConfig = resolveCheckConfig({ env, timeoutMs, retryDelayMs, totalBudgetMs });
     this.httpRequestFn = httpRequestFn;
     this.prisma = prisma;
-    this.emailService = emailService;
+    this.emailService = emailService || createEmailService(env);
     this.aiService = aiService;
 
     // Per-monitor in-memory active check locks
@@ -670,7 +671,7 @@ export class MonitoringEngine {
           maxWait: 10000,
           timeout: 15000,
         });
-      } else if (process.env.NODE_ENV === "production") {
+      } else if (this.env?.NODE_ENV === "production") {
         throw new Error(
           "[MonitoringEngine] Atomic persistence failed: Prisma $transaction is unavailable in production"
         );
