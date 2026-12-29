@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearEmailInterceptor,
+  createEmailService,
   resolveFrontendUrl,
   sendEmail,
   sendOutageAlert,
@@ -110,6 +111,34 @@ describe("emailService", () => {
       });
       const res = await sendEmail({ to: "a@b.com", subject: "Test", html: "x", text: "x" });
       expect(res.success).toBe(false);
+    });
+
+    it("binds createEmailService strictly to injected env instead of global process.env", async () => {
+      vi.stubEnv("FRONTEND_URL", "https://global-should-not-win.example.com");
+      vi.stubEnv("SIMULATE_EMAIL_FAILURE", "true");
+      vi.spyOn(console, "log").mockImplementation(() => {});
+
+      const svc = createEmailService({
+        FRONTEND_URL: "https://injected.example.com",
+        RESEND_API_KEY: "",
+        SIMULATE_EMAIL_FAILURE: "false",
+      });
+      const ok = await svc.sendEmail({ to: "a@b.com", subject: "S", html: "h", text: "t" });
+      expect(ok).toEqual({ success: true, mocked: true });
+
+      const sent = [];
+      setEmailInterceptor(async (payload) => {
+        sent.push(payload);
+        return { success: true };
+      });
+      await svc.sendOutageAlert({
+        to: "a@b.com",
+        monitorName: "API",
+        monitorUrl: "https://api.example.com",
+        startedAt: new Date(),
+      });
+      expect(sent[0].html).toContain('href="https://injected.example.com/incidents"');
+      expect(sent[0].html).not.toContain("global-should-not-win");
     });
   });
 });
