@@ -252,10 +252,26 @@ describe("monitoringEngine", () => {
 
       let inFlight = 0;
       let peak = 0;
+      let releaseFirstBatch;
+      const firstBatchGate = new Promise((resolve) => {
+        releaseFirstBatch = resolve;
+      });
+      let startedCount = 0;
+      let resolveTwoStarted;
+      const twoStarted = new Promise((resolve) => {
+        resolveTwoStarted = resolve;
+      });
+
       const mockHttp = vi.fn(async () => {
         inFlight++;
+        startedCount++;
         peak = Math.max(peak, inFlight);
-        await sleep(30);
+        if (startedCount === 2) {
+          resolveTwoStarted();
+        }
+        if (startedCount <= 2) {
+          await firstBatchGate;
+        }
         inFlight--;
         return { status: "Healthy", statusCode: 200, responseTime: 30, lastChecked: new Date().toISOString() };
       });
@@ -270,49 +286,78 @@ describe("monitoringEngine", () => {
       });
 
       await engine.tick();
-      await engine.tick(); // duplicate tick while active should not double-schedule
+      await twoStarted;
+      expect(engine.getStatus().activeChecks).toBe(2);
+      expect(engine.getStatus().queuedChecks).toBe(4);
 
+      // Duplicate tick while active must not re-enqueue already active or queued monitors
+      await engine.tick();
+      expect(engine.getStatus().activeChecks).toBe(2);
+      expect(engine.getStatus().queuedChecks).toBe(4);
+
+      releaseFirstBatch();
       while (engine.getStatus().activeChecks > 0 || engine.getStatus().queuedChecks > 0) {
         await sleep(10);
       }
       await engine.stop({ gracePeriodMs: 2000 });
 
-      expect(peak).toBeLessThanOrEqual(2);
+      expect(peak).toBe(2);
       expect(mockHttp).toHaveBeenCalledTimes(6);
     });
 
-    it("bounds work queue and paginates fairly across ticks", async () => {
+    it("enforces maxQueueSize overflow deferral and paginates fairly across ticks", async () => {
       const prisma = createMockPrisma();
       const user = await prisma.user.create({
         data: { name: "Owner", email: "p@example.com", passwordHash: "h" },
       });
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 6; i++) {
         await prisma.monitor.create({
           data: { userId: user.id, name: `M${i}`, url: `https://m${i}.example.com`, interval: 1 },
         });
       }
 
-      const checkedUrls = [];
-      const engine = new MonitoringEngine({
+      let releaseFirst;
+      const firstGate = new Promise((resolve) => {
+        releaseFirst = resolve;
+      });
+      let resolveFirstStarted;
+      const firstStarted = new Promise((resolve) => {
+        resolveFirstStarted = resolve;
+      });
+      let callCount = 0;
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const boundedEngine = new MonitoringEngine({
         concurrency: 1,
         maxQueueSize: 2,
-        dbBatchSize: 2,
+        dbBatchSize: 6,
         prisma,
-        httpRequestFn: async (url) => {
-          checkedUrls.push(url);
-          await sleep(10);
+        httpRequestFn: async () => {
+          callCount++;
+          if (callCount === 1) {
+            resolveFirstStarted();
+            await firstGate;
+          }
           return { status: "Healthy", statusCode: 200, responseTime: 10, lastChecked: new Date().toISOString() };
         },
         emailService: {},
       });
 
-      await engine.tick();
-      expect(engine.getStatus().lastEvaluatedMonitorId).toBe(2);
-      await engine.stop({ gracePeriodMs: 1000 });
+      await boundedEngine.tick();
+      await firstStarted;
+      // Only 2 queued out of the 6 due monitors; overflow monitors are deferred
+      expect(boundedEngine.getStatus().activeChecks).toBe(1);
+      expect(boundedEngine.getStatus().queuedChecks).toBeLessThanOrEqual(2);
+      expect(boundedEngine.getStatus().activeChecks + boundedEngine.getStatus().queuedChecks).toBeLessThanOrEqual(3);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("Work queue full"));
 
-      // Reset shutdown state on fresh tick isn't needed; verify wrap-around cursor reset with new engine
-      const engine2 = new MonitoringEngine({
-        concurrency: 5,
+      releaseFirst();
+      await boundedEngine.stop({ gracePeriodMs: 1000 });
+      expect(callCount).toBeLessThan(6);
+
+      // Verify fair keyset pagination wrap-around on a separate engine
+      const paginationEngine = new MonitoringEngine({
+        concurrency: 6,
         dbBatchSize: 3,
         prisma,
         httpRequestFn: async () => ({
@@ -323,14 +368,42 @@ describe("monitoringEngine", () => {
         }),
         emailService: {},
       });
-      await engine2.tick();
-      expect(engine2.getStatus().lastEvaluatedMonitorId).toBe(3);
-      await engine2.tick();
-      expect(engine2.getStatus().lastEvaluatedMonitorId).toBe(5);
-      await engine2.tick(); // wraps around
-      expect(engine2.getStatus().lastEvaluatedMonitorId).toBeLessThanOrEqual(3);
-      await engine2.stop({ gracePeriodMs: 1000 });
-      expect(checkedUrls.length).toBeGreaterThanOrEqual(1);
+      await paginationEngine.tick();
+      expect(paginationEngine.getStatus().lastEvaluatedMonitorId).toBe(3);
+      await paginationEngine.tick();
+      expect(paginationEngine.getStatus().lastEvaluatedMonitorId).toBe(6);
+      await paginationEngine.tick(); // wraps around
+      expect(paginationEngine.getStatus().lastEvaluatedMonitorId).toBeLessThanOrEqual(3);
+      await paginationEngine.stop({ gracePeriodMs: 1000 });
+    });
+
+    it("uses injected env.NODE_ENV instead of global process.env.NODE_ENV when checking $transaction", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const engine = new MonitoringEngine({
+        env: { NODE_ENV: "production" },
+        prisma: {
+          monitor: { update: vi.fn() },
+        },
+        httpRequestFn: async () => ({
+          status: "Healthy",
+          statusCode: 200,
+          responseTime: 10,
+          lastChecked: new Date().toISOString(),
+        }),
+        emailService: {},
+      });
+
+      const res = await engine.processMonitorCheck({
+        id: 1,
+        userId: 1,
+        name: "Prod",
+        url: "https://api.example.com",
+        status: "Healthy",
+      });
+
+      expect(res.persisted).toBe(false);
+      expect(res.dbError).toContain("$transaction is unavailable in production");
+      expect(errorSpy).toHaveBeenCalled();
     });
 
     it("opens and resolves incidents atomically and triggers post-commit email and AI hooks", async () => {
@@ -429,10 +502,22 @@ describe("monitoringEngine", () => {
         data: { userId: user.id, name: "Slow", url: "http://127.0.0.1:0/slow", interval: 1 },
       });
 
+      let resolveRequestReceived;
+      const requestReceived = new Promise((resolve) => {
+        resolveRequestReceived = resolve;
+      });
+      let requestAborted = false;
+
       const slowServer = http.createServer((_req, res) => {
+        resolveRequestReceived();
+        res.on("close", () => {
+          requestAborted = true;
+        });
         setTimeout(() => {
-          res.writeHead(200);
-          res.end("ok");
+          if (!res.writableEnded) {
+            res.writeHead(200);
+            res.end("ok");
+          }
         }, 5000);
       });
       await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
@@ -443,7 +528,8 @@ describe("monitoringEngine", () => {
         const localHttpFn = (url, { signal }) =>
           new Promise((resolve, reject) => {
             const req = http.get(url, (res) => {
-              res.resume();
+              res.destroy();
+              req.destroy();
               resolve({ status: "Healthy", statusCode: res.statusCode, responseTime: 10, lastChecked: new Date().toISOString() });
             });
             const onAbort = () => {
@@ -464,11 +550,15 @@ describe("monitoringEngine", () => {
         });
 
         await engine.tick();
-        await sleep(25);
+        await requestReceived;
+        expect(engine.getStatus().activeChecks).toBe(1);
         await engine.stop({ gracePeriodMs: 50 });
 
         expect(engine.getStatus().activeChecks).toBe(0);
         expect(prisma.__state.checkLogs).toHaveLength(0);
+        // Wait briefly for TCP teardown event on local server
+        await sleep(20);
+        expect(requestAborted).toBe(true);
       } finally {
         slowServer.closeAllConnections?.();
         await new Promise((resolve) => slowServer.close(resolve));
