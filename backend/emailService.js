@@ -47,13 +47,14 @@ export function resolveFrontendUrl(env = process.env) {
   return DEFAULT_FRONTEND_URL;
 }
 
-let resendClient = null;
+const resendClientsByKey = new Map();
 
-function getResendClient() {
-  if (!resendClient && process.env.RESEND_API_KEY) {
-    resendClient = new Resend(process.env.RESEND_API_KEY);
+function getResendClient(apiKey) {
+  if (!apiKey) return null;
+  if (!resendClientsByKey.has(apiKey)) {
+    resendClientsByKey.set(apiKey, new Resend(apiKey));
   }
-  return resendClient;
+  return resendClientsByKey.get(apiKey);
 }
 
 // Interceptor hook for automated testing without sending real emails
@@ -67,19 +68,19 @@ export function clearEmailInterceptor() {
   emailInterceptor = null;
 }
 
-export async function sendEmail({ to, subject, html, text }) {
+export async function sendEmail({ to, subject, html, text, env = process.env }) {
   try {
     // If an interceptor is registered (e.g. during tests), delegate to it
     if (emailInterceptor) {
       return await emailInterceptor({ to, subject, html, text });
     }
 
-    const apiKey = process.env.RESEND_API_KEY;
-    const fromEmail = process.env.ALERT_FROM_EMAIL || "alerts@pulsemonitor.dev";
+    const apiKey = env.RESEND_API_KEY;
+    const fromEmail = env.ALERT_FROM_EMAIL || "alerts@pulsemonitor.dev";
 
     console.log("[EMAIL_OUTBOX]:" + JSON.stringify({ to, subject, text, from: fromEmail }));
 
-    if (process.env.SIMULATE_EMAIL_FAILURE === "true") {
+    if (env.SIMULATE_EMAIL_FAILURE === "true") {
       console.log(`[EmailService] Simulated delivery failure for ${to}`);
       return { success: false, error: new Error("Simulated Resend API delivery failure") };
     }
@@ -91,7 +92,7 @@ export async function sendEmail({ to, subject, html, text }) {
       return { success: true, mocked: true };
     }
 
-    const resend = getResendClient();
+    const resend = getResendClient(apiKey);
     const { data, error } = await resend.emails.send({
       from: fromEmail,
       to,
@@ -114,10 +115,10 @@ export async function sendEmail({ to, subject, html, text }) {
   }
 }
 
-export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }) {
+export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt, env = process.env }) {
   const safeName = escapeHtml(monitorName);
   const safeUrl = escapeHtml(monitorUrl);
-  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl()}/incidents`);
+  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl(env)}/incidents`);
   const formattedTime = new Date(startedAt).toUTCString();
   const subject = `[PulseMonitor] Monitor Down — ${safeName}`;
   const html = `
@@ -147,13 +148,14 @@ export async function sendOutageAlert({ to, monitorName, monitorUrl, startedAt }
     subject,
     html,
     text: `[PulseMonitor] Alert: ${safeName} is Down.\nTarget URL: ${safeUrl}\nIncident Started: ${formattedTime}\nStatus: Down\nPlease inspect your server logs or open PulseMonitor.`,
+    env,
   });
 }
 
-export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt, resolvedAt }) {
+export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt, resolvedAt, env = process.env }) {
   const safeName = escapeHtml(monitorName);
   const safeUrl = escapeHtml(monitorUrl);
-  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl()}/incidents`);
+  const safeIncidentsUrl = escapeHtml(`${resolveFrontendUrl(env)}/incidents`);
   const startTime = new Date(startedAt).toUTCString();
   const recoverTime = new Date(resolvedAt).toUTCString();
   const durationMs = Math.max(0, new Date(resolvedAt).getTime() - new Date(startedAt).getTime());
@@ -191,5 +193,18 @@ export async function sendRecoveryAlert({ to, monitorName, monitorUrl, startedAt
     subject,
     html,
     text: `[PulseMonitor] Resolved: ${safeName} has Recovered.\nTarget URL: ${safeUrl}\nIncident Started: ${startTime}\nResolved: ${recoverTime}\nTotal Downtime: ${durationStr}\nStatus: Healthy.`,
+    env,
   });
+}
+
+/**
+ * Creates an email service bound to a specific env object so injected configuration
+ * in createApp({ env }) does not fall back to global process.env.
+ */
+export function createEmailService(env = process.env) {
+  return {
+    sendEmail: (params) => sendEmail({ ...params, env }),
+    sendOutageAlert: (params) => sendOutageAlert({ ...params, env }),
+    sendRecoveryAlert: (params) => sendRecoveryAlert({ ...params, env }),
+  };
 }
