@@ -551,6 +551,112 @@ describe("PulseMonitor API Integration (Supertest)", () => {
       const readyDrain = await request(ctx.app).get("/api/ready");
       expect(readyDrain.status).toBe(503);
       expect(readyDrain.body).toEqual({ status: "shutting_down", database: "unknown" });
+
+      const apiDrain = await request(ctx.app).get("/api/monitors");
+      expect(apiDrain.status).toBe(503);
+      expect(apiDrain.headers.connection).toBe("close");
+      expect(apiDrain.body.error).toBe("Server is shutting down");
+    });
+
+    it("exempts /api/health and /api/ready from apiLimiter even after quota exhaustion", async () => {
+      const ctx = setupTestContext({
+        rateLimits: { api: { max: 2, windowMs: 60_000 } },
+      });
+
+      expect((await request(ctx.app).get("/api/nonexistent")).status).toBe(404);
+      expect((await request(ctx.app).get("/api/nonexistent")).status).toBe(404);
+      expect((await request(ctx.app).get("/api/nonexistent")).status).toBe(429);
+
+      expect((await request(ctx.app).get("/api/health")).status).toBe(200);
+      expect((await request(ctx.app).get("/api/ready")).status).toBe(200);
+    });
+
+    it("uses injected env for default Gemini configuration instead of global process.env", async () => {
+      vi.stubEnv("GEMINI_API_KEY", "global-host-key-should-not-leak");
+      try {
+        const prisma = createMockPrisma();
+        const ctx = createApp({
+          env: {
+            NODE_ENV: "test",
+            JWT_SECRET: TEST_JWT_SECRET,
+            BCRYPT_SALT_ROUNDS: "4",
+            ALLOWED_ORIGINS: "https://pulsemonitor.vercel.app",
+            GEMINI_API_KEY: "",
+          },
+          prisma,
+          validateUrl: async (url) => ({ isValid: true, parsedUrl: new URL(url) }),
+          httpRequestFn: async () => ({
+            status: "Healthy",
+            statusCode: 200,
+            responseTime: 10,
+            lastChecked: new Date().toISOString(),
+          }),
+        });
+        const u1 = await registerAndLogin(ctx.app, { email: "envai@example.com" });
+        const mon = (
+          await request(ctx.app)
+            .post("/api/monitors")
+            .set("Authorization", `Bearer ${u1.token}`)
+            .send({ name: "API", url: "https://api.example.com", interval: 5 })
+        ).body;
+        const inc = await prisma.incident.create({
+          data: { monitorId: mon.id, status: "Open" },
+        });
+        const res = await request(ctx.app)
+          .post(`/api/incidents/${inc.id}/analysis`)
+          .set("Authorization", `Bearer ${u1.token}`);
+        expect(res.status).toBe(503);
+        expect(res.body.code).toBe("AI_NOT_CONFIGURED");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("waits for in-flight async route handlers via waitForActiveRequests", async () => {
+      let releaseProbe;
+      const probeGate = new Promise((resolve) => {
+        releaseProbe = resolve;
+      });
+      let resolveProbeStarted;
+      const probeStarted = new Promise((resolve) => {
+        resolveProbeStarted = resolve;
+      });
+
+      const ctx = setupTestContext({
+        httpRequestFn: async () => {
+          resolveProbeStarted();
+          await probeGate;
+          return {
+            status: "Healthy",
+            statusCode: 200,
+            responseTime: 20,
+            lastChecked: new Date().toISOString(),
+          };
+        },
+      });
+      const u1 = await registerAndLogin(ctx.app, { email: "drain@example.com" });
+
+      const inFlightReq = request(ctx.app)
+        .post("/api/monitors")
+        .set("Authorization", `Bearer ${u1.token}`)
+        .send({ name: "Slow Create", url: "https://api.example.com", interval: 5 })
+        .then((r) => r);
+
+      await probeStarted;
+      let drainResolved = false;
+      const drainPromise = ctx.waitForActiveRequests({ timeoutMs: 2000 }).then((r) => {
+        drainResolved = true;
+        return r;
+      });
+
+      // Verify drain waits while handler is still running
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(drainResolved).toBe(false);
+
+      releaseProbe();
+      const [reqRes, drainRes] = await Promise.all([inFlightReq, drainPromise]);
+      expect(reqRes.status).toBe(201);
+      expect(drainRes.drained).toBe(true);
     });
 
     it("enforces CORS allowlist, maps malformed JSON to 400, and returns safe 404", async () => {
