@@ -4,8 +4,8 @@ import dns from "node:dns/promises";
 import net from "node:net";
 
 /**
- * Parses an IPv4 address string into an array of 4 octet numbers,
- * or null if invalid.
+ * Parses a dotted-quad IPv4 address string into an array of 4 octet numbers,
+ * or null if invalid. Strict octal parsing rejects ambiguous digits like "08" or "09".
  */
 export function parseIPv4(ip) {
   if (typeof ip !== "string") return null;
@@ -15,11 +15,11 @@ export function parseIPv4(ip) {
   const octets = [];
   for (const part of parts) {
     if (!/^\d+$/.test(part)) return null;
-    // Disallow leading zeros unless the octet is exactly "0"
     if (part.length > 1 && part.startsWith("0")) {
-      // Octal or ambigious notation - parse as octal/decimal but flag
+      // Strict octal notation only (digits 0-7); reject invalid octal like "08"/"09"
+      if (!/^0[0-7]+$/.test(part)) return null;
       const parsed = parseInt(part, 8);
-      if (isNaN(parsed) || parsed < 0 || parsed > 255) return null;
+      if (Number.isNaN(parsed) || parsed < 0 || parsed > 255) return null;
       octets.push(parsed);
       continue;
     }
@@ -28,6 +28,73 @@ export function parseIPv4(ip) {
     octets.push(num);
   }
   return octets;
+}
+
+/**
+ * Parses a POSIX/inet_aton style IPv4 literal (1-4 parts, decimal/octal/hex).
+ * Returns:
+ * - { octets: [a, b, c, d] } when valid
+ * - { invalid: true, reason } when the input looks numeric/obfuscated IPv4 but is malformed (e.g. invalid octal "08")
+ * - null when the input is not an IPv4-like numeric string (e.g. a normal domain name)
+ */
+function parseFlexibleIPv4(input) {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!trimmed) return null;
+
+  const parts = trimmed.split(".");
+  if (parts.length < 1 || parts.length > 4) return null;
+
+  // Every segment must be decimal, octal, or hex numeric; otherwise it's a normal hostname
+  if (!parts.every((p) => /^(0[xX][0-9a-fA-F]+|\d+)$/.test(p))) {
+    return null;
+  }
+
+  const values = [];
+  for (const part of parts) {
+    let val;
+    if (/^0[xX][0-9a-fA-F]+$/.test(part)) {
+      val = parseInt(part, 16);
+    } else if (part.length > 1 && part.startsWith("0")) {
+      if (!/^0[0-7]+$/.test(part)) {
+        return { invalid: true, reason: `Invalid octal octet "${part}" in IPv4 address` };
+      }
+      val = parseInt(part, 8);
+    } else {
+      val = Number(part);
+    }
+
+    if (!Number.isSafeInteger(val) || val < 0) {
+      return { invalid: true, reason: `Invalid IPv4 segment "${part}"` };
+    }
+    values.push(val);
+  }
+
+  if (values.length === 1) {
+    const [a] = values;
+    if (a > 0xffffffff) return { invalid: true, reason: "IPv4 integer value out of range" };
+    return {
+      octets: [(a >>> 24) & 0xff, (a >>> 16) & 0xff, (a >>> 8) & 0xff, a & 0xff],
+    };
+  }
+  if (values.length === 2) {
+    const [a, b] = values;
+    if (a > 0xff || b > 0xffffff) return { invalid: true, reason: "Short-form IPv4 value out of range" };
+    return {
+      octets: [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff],
+    };
+  }
+  if (values.length === 3) {
+    const [a, b, c] = values;
+    if (a > 0xff || b > 0xff || c > 0xffff) return { invalid: true, reason: "Short-form IPv4 value out of range" };
+    return {
+      octets: [a, b, (c >>> 8) & 0xff, c & 0xff],
+    };
+  }
+  if (values.some((v) => v > 0xff)) {
+    return { invalid: true, reason: "IPv4 octet out of range" };
+  }
+  return { octets: values };
 }
 
 /**
@@ -272,28 +339,19 @@ export function isPrivateOrReservedIP(ip) {
   if (typeof ip !== "string") return { blocked: true, reason: "Invalid IP" };
   const trimmed = ip.trim().replace(/^\[|\]$/g, "");
 
-  // Try IPv4
-  const ipv4Octets = parseIPv4(trimmed);
-  if (ipv4Octets) {
-    return isPrivateOrReservedIPv4(ipv4Octets);
+  // Try strict or obfuscated IPv4 (decimal, octal, hex, short-form, dword)
+  const flexibleIPv4 = parseFlexibleIPv4(trimmed);
+  if (flexibleIPv4) {
+    if (flexibleIPv4.invalid) {
+      return { blocked: true, reason: flexibleIPv4.reason };
+    }
+    return isPrivateOrReservedIPv4(flexibleIPv4.octets);
   }
 
   // Try IPv6
   const ipv6Words = parseIPv6(trimmed);
   if (ipv6Words) {
     return isPrivateOrReservedIPv6(ipv6Words);
-  }
-
-  // Check if it's an integer / dword representation
-  if (/^\d+$/.test(trimmed)) {
-    const num = Number(trimmed);
-    if (num >= 0 && num <= 0xffffffff) {
-      const a = (num >>> 24) & 0xff;
-      const b = (num >>> 16) & 0xff;
-      const c = (num >>> 8) & 0xff;
-      const d = num & 0xff;
-      return isPrivateOrReservedIPv4([a, b, c, d]);
-    }
   }
 
   return { blocked: true, reason: "Unrecognized or invalid IP format" };
@@ -342,13 +400,8 @@ export function isForbiddenHostname(hostname) {
     }
   }
 
-  // If normalized hostname is directly an IP address (including dotted-octal IPv4 like 0177.0.0.1)
-  if (net.isIP(normalized) || parseIPv4(normalized)) {
-    return isPrivateOrReservedIP(normalized);
-  }
-
-  // If normalized is pure integer/octal/hex
-  if (/^(0x[0-9a-fA-F]+|\d+)$/.test(normalized)) {
+  // If normalized hostname is directly an IP address (IPv4/IPv6 or obfuscated/short-form/octal/hex IPv4)
+  if (net.isIP(normalized) || parseFlexibleIPv4(normalized)) {
     return isPrivateOrReservedIP(normalized);
   }
 
@@ -446,6 +499,43 @@ function createAbortError(message = "The operation was aborted") {
   err.name = "AbortError";
   err.code = "ABORT_ERR";
   return err;
+}
+
+/**
+ * Safely closes a monitoring HTTP response stream and its underlying request socket
+ * so slow-drip or unbounded response bodies cannot leak sockets or bandwidth.
+ */
+function closeResponseStream(response) {
+  const stream = response?.stream;
+  const req = response?.req;
+
+  if (stream) {
+    if (typeof stream.on === "function") {
+      // Prevent unhandled 'error' events triggered while tearing down an active response
+      stream.on("error", () => {});
+    }
+    if (typeof stream.destroy === "function") {
+      try {
+        stream.destroy();
+      } catch {
+        // Ignore teardown errors on already-closed streams
+      }
+    } else if (typeof stream.resume === "function") {
+      try {
+        stream.resume();
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  if (req && typeof req.destroy === "function" && !req.destroyed) {
+    try {
+      req.destroy();
+    } catch {
+      // Ignore teardown errors on already-closed requests
+    }
+  }
 }
 
 export async function safeHttpRequest(targetUrl, options = {}) {
@@ -579,6 +669,7 @@ export async function safeHttpRequest(targetUrl, options = {}) {
               Host: parsed.host,
               "User-Agent": "PulseMonitor/1.0",
               Accept: "*/*",
+              Connection: "close",
             },
             timeout: candidateTimeout,
             family: isIpV6 ? 6 : 4,
@@ -597,6 +688,7 @@ export async function safeHttpRequest(targetUrl, options = {}) {
               statusCode: res.statusCode || 0,
               headers: res.headers,
               stream: res,
+              req,
               connectedIp: targetIp,
             });
           });
@@ -663,8 +755,9 @@ export async function safeHttpRequest(targetUrl, options = {}) {
       Boolean(response.headers.location);
 
     if (isRedirect) {
-      // Drain and close stream
-      response.stream.resume();
+      // Read redirect metadata before closing the response socket immediately
+      const locationHeader = response.headers.location;
+      closeResponseStream(response);
 
       redirectsCount++;
       if (redirectsCount > maxRedirects) {
@@ -672,13 +765,13 @@ export async function safeHttpRequest(targetUrl, options = {}) {
       }
 
       // Resolve redirect URL relative to current URL
-      const nextUrl = new URL(response.headers.location, currentUrl).toString();
+      const nextUrl = new URL(locationHeader, currentUrl).toString();
       currentUrl = nextUrl;
       continue;
     }
 
-    // Response received - drain stream to prevent memory leak
-    response.stream.resume();
+    // Response received - immediately close body/socket so unbounded streams cannot hang open
+    closeResponseStream(response);
     const duration = Date.now() - startTime;
 
     // HTTP Health Classification:
