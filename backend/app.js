@@ -3,7 +3,7 @@ import cors from "cors";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { prisma as defaultPrisma } from "./prisma.js";
-import { sendOutageAlert, sendRecoveryAlert } from "./emailService.js";
+import { createEmailService } from "./emailService.js";
 import { validateMonitorUrl } from "./ssrfProtection.js";
 import { createRateLimiter } from "./rateLimiter.js";
 import {
@@ -11,7 +11,7 @@ import {
   executeCheckWithRetry,
   resolveCheckConfig,
 } from "./monitoringEngine.js";
-import { AiIncidentAnalyst } from "./aiService.js";
+import { AiIncidentAnalyst, getAiConfig } from "./aiService.js";
 import { createAiIncidentRouter } from "./aiRoutes.js";
 import {
   validateMonitorInput,
@@ -88,7 +88,7 @@ function parsePositiveIntConfig(val, fallback) {
 export function createApp({
   env = process.env,
   prisma = defaultPrisma,
-  emailService = { sendOutageAlert, sendRecoveryAlert },
+  emailService,
   validateUrl = validateMonitorUrl,
   httpRequestFn,
   aiAnalyst: injectedAiAnalyst,
@@ -96,6 +96,7 @@ export function createApp({
   isShuttingDown = () => false,
   rateLimits = {},
 } = {}) {
+  const resolvedEmailService = emailService || createEmailService(env);
   // Load and validate JWT secret (must be at least 32 bytes for HS256 security)
   const JWT_SECRET = env.JWT_SECRET;
   if (!JWT_SECRET || !JWT_SECRET.trim() || Buffer.byteLength(JWT_SECRET.trim(), "utf8") < 32) {
@@ -139,6 +140,116 @@ export function createApp({
     })
   );
 
+  // Liveness probe: mounted before rate limiters so orchestrators never receive 429s.
+  // Intentionally avoids DB queries so serverless Postgres (Neon) can scale to zero.
+  app.get("/api/health", (request, response) => {
+    if (isShuttingDown()) {
+      return response.status(503).json({
+        status: "shutting_down",
+      });
+    }
+    response.json({
+      status: "ok",
+    });
+  });
+
+  // Readiness probe: mounted before rate limiters; verifies process is not draining and PostgreSQL responds.
+  app.get("/api/ready", async (request, response) => {
+    if (isShuttingDown()) {
+      return response.status(503).json({
+        status: "shutting_down",
+        database: "unknown",
+      });
+    }
+
+    try {
+      if (typeof prisma?.$queryRaw !== "function") {
+        throw new Error("Database readiness check unavailable");
+      }
+      await prisma.$queryRaw`SELECT 1`;
+      return response.status(200).json({
+        status: "ready",
+        database: "connected",
+      });
+    } catch {
+      return response.status(503).json({
+        status: "unavailable",
+        database: "disconnected",
+      });
+    }
+  });
+
+  // Track active HTTP request lifecycles and reject new non-probe requests during shutdown.
+  const activeRequests = new Set();
+  app.use((request, response, next) => {
+    if (isShuttingDown()) {
+      response.setHeader("Connection", "close");
+      return response.status(503).json({
+        error: "Server is shutting down",
+      });
+    }
+
+    let settled = false;
+    let resolveDone;
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
+    const markDone = () => {
+      if (settled) return;
+      settled = true;
+      activeRequests.delete(donePromise);
+      response.removeListener("finish", markDone);
+      response.removeListener("close", markDone);
+      resolveDone();
+    };
+    activeRequests.add(donePromise);
+    response.once("finish", markDone);
+    response.once("close", markDone);
+    next();
+  });
+
+  const activeHandlers = new Set();
+  function trackAsync(handler) {
+    return (request, response, next) => {
+      const p = Promise.resolve()
+        .then(() => handler(request, response, next))
+        .catch(next);
+      activeHandlers.add(p);
+      p.finally(() => {
+        activeHandlers.delete(p);
+      });
+    };
+  }
+
+  async function waitForActiveRequests({ timeoutMs = 5000 } = {}) {
+    const getPending = () => [
+      ...Array.from(activeRequests),
+      ...Array.from(activeHandlers),
+    ];
+    if (getPending().length === 0) {
+      return { drained: true, remaining: 0 };
+    }
+
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    });
+
+    while (getPending().length > 0) {
+      const outcome = await Promise.race([
+        Promise.allSettled(getPending()).then(() => "settled"),
+        timeoutPromise,
+      ]);
+      if (outcome === "timeout") {
+        break;
+      }
+    }
+    if (timer) clearTimeout(timer);
+
+    const remaining = getPending().length;
+    return { drained: remaining === 0, remaining };
+  }
+
   // Payload size limit to prevent request body flooding
   app.use(express.json({ limit: "100kb" }));
 
@@ -180,7 +291,7 @@ export function createApp({
     ...rateLimits.aiAnalysis,
   });
 
-  // Apply general API rate limiter to all /api/ endpoints
+  // Apply general API rate limiter to all /api/ endpoints (health/ready are already mounted above)
   app.use("/api/", apiLimiter);
 
   /**
@@ -201,7 +312,12 @@ export function createApp({
     });
   }
 
-  const aiAnalyst = injectedAiAnalyst || new AiIncidentAnalyst({ prisma });
+  const aiAnalyst =
+    injectedAiAnalyst ||
+    new AiIncidentAnalyst({
+      prisma,
+      getConfig: () => getAiConfig(env),
+    });
 
   // Monitoring Engine initialization (uses the same env-resolved timeout/retry config)
   const engineConcurrency = parsePositiveIntConfig(env.MAX_CONCURRENT_CHECKS, 5);
@@ -216,12 +332,12 @@ export function createApp({
     env,
     httpRequestFn,
     prisma,
-    emailService,
+    emailService: resolvedEmailService,
     aiService: aiAnalyst,
   });
 
   // Authentication Routes
-  app.post("/api/auth/register", registerLimiter, async (request, response, next) => {
+  app.post("/api/auth/register", registerLimiter, trackAsync(async (request, response, next) => {
     try {
       const validation = validateRegisterInput(request.body);
       if (!validation.isValid) {
@@ -265,7 +381,7 @@ export function createApp({
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   app.post("/api/auth/login", authLimiter, async (request, response, next) => {
     try {
@@ -365,7 +481,7 @@ export function createApp({
   }
 
   // Protected Monitor Routes
-  app.post("/api/monitors", requireAuth, monitorWriteLimiter, async (request, response, next) => {
+  app.post("/api/monitors", requireAuth, monitorWriteLimiter, trackAsync(async (request, response, next) => {
     try {
       const validation = validateMonitorInput(request.body);
       if (!validation.isValid) {
@@ -421,9 +537,9 @@ export function createApp({
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
-  app.delete("/api/monitors/:id", requireAuth, monitorWriteLimiter, async (request, response, next) => {
+  app.delete("/api/monitors/:id", requireAuth, monitorWriteLimiter, trackAsync(async (request, response, next) => {
     try {
       const id = parsePositiveInt(request.params.id);
       if (!id) {
@@ -453,9 +569,9 @@ export function createApp({
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
-  app.put("/api/monitors/:id", requireAuth, monitorWriteLimiter, async (request, response, next) => {
+  app.put("/api/monitors/:id", requireAuth, monitorWriteLimiter, trackAsync(async (request, response, next) => {
     try {
       const id = parsePositiveInt(request.params.id);
       if (!id) {
@@ -511,9 +627,9 @@ export function createApp({
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
-  app.patch("/api/monitors/:id/pause", requireAuth, monitorWriteLimiter, async (request, response, next) => {
+  app.patch("/api/monitors/:id/pause", requireAuth, monitorWriteLimiter, trackAsync(async (request, response, next) => {
     try {
       const id = parsePositiveInt(request.params.id);
       if (!id) {
@@ -550,7 +666,7 @@ export function createApp({
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   app.get("/api/monitors", requireAuth, async (request, response, next) => {
     try {
@@ -788,44 +904,6 @@ export function createApp({
     }
   });
 
-  // Liveness probe: intentionally avoids DB queries so serverless Postgres (Neon) can scale to zero.
-  app.get("/api/health", (request, response) => {
-    if (isShuttingDown()) {
-      return response.status(503).json({
-        status: "shutting_down",
-      });
-    }
-    response.json({
-      status: "ok",
-    });
-  });
-
-  // Readiness probe: verifies process is not draining and PostgreSQL responds.
-  app.get("/api/ready", async (request, response) => {
-    if (isShuttingDown()) {
-      return response.status(503).json({
-        status: "shutting_down",
-        database: "unknown",
-      });
-    }
-
-    try {
-      if (typeof prisma?.$queryRaw !== "function") {
-        throw new Error("Database readiness check unavailable");
-      }
-      await prisma.$queryRaw`SELECT 1`;
-      return response.status(200).json({
-        status: "ready",
-        database: "connected",
-      });
-    } catch {
-      return response.status(503).json({
-        status: "unavailable",
-        database: "disconnected",
-      });
-    }
-  });
-
   // 404 Route Not Found Handler
   app.use((request, response) => {
     response.status(404).json({
@@ -875,6 +953,7 @@ export function createApp({
     monitoringEngine,
     aiAnalyst,
     checkMonitor,
+    waitForActiveRequests,
     limiters: {
       apiLimiter,
       authLimiter,
