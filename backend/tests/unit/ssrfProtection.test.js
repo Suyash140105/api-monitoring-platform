@@ -60,9 +60,12 @@ function createMockClientModule(responseHandlers) {
 
 describe("ssrfProtection", () => {
   describe("IPv4 / IPv6 parsing and classification", () => {
-    it("parses IPv4 (including octal) and blocks reserved ranges", () => {
+    it("parses IPv4 (including strict octal), rejects invalid octal, and blocks reserved ranges", () => {
       expect(parseIPv4("93.184.216.34")).toEqual([93, 184, 216, 34]);
       expect(parseIPv4("0177.0.0.1")).toEqual([127, 0, 0, 1]);
+      expect(parseIPv4("08.0.0.1")).toBeNull();
+      expect(parseIPv4("93.08.216.34")).toBeNull();
+      expect(parseIPv4("127.09.0.1")).toBeNull();
       expect(parseIPv4("999.0.0.1")).toBeNull();
       expect(parseIPv4("1.2.3")).toBeNull();
 
@@ -124,16 +127,24 @@ describe("ssrfProtection", () => {
       expect(isPrivateOrReservedIP("::ffff:93.184.216.34").blocked).toBe(false);
     });
 
-    it("blocks forbidden hostnames, suffixes, and obfuscated IPs", () => {
+    it("blocks forbidden hostnames, suffixes, invalid octal, and obfuscated IPv4 formats", () => {
       expect(isForbiddenHostname("localhost").blocked).toBe(true);
       expect(isForbiddenHostname("api.internal").blocked).toBe(true);
       expect(isForbiddenHostname("metadata.google.internal").blocked).toBe(true);
       expect(isForbiddenHostname("instance-data").blocked).toBe(true);
       expect(isForbiddenHostname("0x7f000001").blocked).toBe(true);
+      expect(isForbiddenHostname("0x7f.0.0.1").blocked).toBe(true);
+      expect(isForbiddenHostname("127.1").blocked).toBe(true);
+      expect(isForbiddenHostname("127.0.1").blocked).toBe(true);
+      expect(isForbiddenHostname("017700000001").blocked).toBe(true);
       expect(isForbiddenHostname("2130706433").blocked).toBe(true);
       expect(isForbiddenHostname("0177.0.0.1").blocked).toBe(true);
+      expect(isForbiddenHostname("08.0.0.1").blocked).toBe(true);
+      expect(isForbiddenHostname("93.08.216.34").blocked).toBe(true);
       expect(isForbiddenHostname("").blocked).toBe(true);
       expect(isForbiddenHostname("api.example.com").blocked).toBe(false);
+      expect(isForbiddenHostname("0xdeadbeef.example.com").blocked).toBe(false);
+      expect(isForbiddenHostname("93.184.216.34").blocked).toBe(false);
     });
   });
 
@@ -248,6 +259,52 @@ describe("ssrfProtection", () => {
           maxRedirects: 1,
         })
       ).rejects.toThrow(/Maximum redirect limit/);
+    });
+
+    it("destroys response stream and request socket after headers on both redirects and final responses", async () => {
+      const destroyedStreams = [];
+      const destroyedReqs = [];
+      let call = 0;
+
+      const client = {
+        request: (_opts, cb) => {
+          const reqEmitter = new EventEmitter();
+          reqEmitter.destroyed = false;
+          reqEmitter.destroy = vi.fn(() => {
+            reqEmitter.destroyed = true;
+            destroyedReqs.push(reqEmitter);
+          });
+          reqEmitter.end = () => {
+            process.nextTick(() => {
+              const stream = new Readable({ read() {} }); // never ends on its own
+              const origDestroy = stream.destroy.bind(stream);
+              stream.destroy = vi.fn((err) => {
+                destroyedStreams.push(stream);
+                return origDestroy(err);
+              });
+              if (call++ === 0) {
+                stream.statusCode = 302;
+                stream.headers = { location: "https://api.example.com/final" };
+              } else {
+                stream.statusCode = 200;
+                stream.headers = {};
+              }
+              cb(stream);
+            });
+          };
+          return reqEmitter;
+        },
+      };
+
+      const res = await safeHttpRequest("https://api.example.com/start", {
+        dnsLookupFn: publicDns,
+        clientModule: client,
+      });
+
+      expect(res.status).toBe("Healthy");
+      expect(res.statusCode).toBe(200);
+      expect(destroyedStreams).toHaveLength(2);
+      expect(destroyedReqs).toHaveLength(2);
     });
 
     it("falls back from failing IPv4 candidate to secondary validated IPv6 candidate", async () => {
